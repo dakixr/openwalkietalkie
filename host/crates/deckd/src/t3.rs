@@ -83,14 +83,13 @@ pub fn homes(cfg: &crate::config::T3) -> Vec<PathBuf> {
     homes
 }
 
-/// The first home whose server is running and whose `t3` command exists:
-/// that command and the server's origin.
+/// The first home whose server is running and whose `t3` command exists.
 #[must_use]
-pub fn discover(cfg: &crate::config::T3) -> Option<(PathBuf, String)> {
+pub fn discover(cfg: &crate::config::T3) -> Option<T3Home> {
     homes(cfg).into_iter().find_map(|home| {
         let origin = origin(&home)?;
         let bin = bin(cfg, &home);
-        bin.exists().then_some((bin, origin))
+        bin.exists().then_some(T3Home { home, bin, origin })
     })
 }
 
@@ -116,6 +115,14 @@ fn origin_of(runtime: &Value) -> Option<String> {
     let rest = origin.strip_prefix("http://")?;
     let host = rest.rsplit_once(':').map_or(rest, |(host, _)| host);
     matches!(host, "127.0.0.1" | "localhost" | "[::1]").then(|| origin.to_string())
+}
+
+/// A running T3 Code: its data directory, its `t3` command and its origin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct T3Home {
+    pub home: PathBuf,
+    pub bin: PathBuf,
+    pub origin: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -455,7 +462,13 @@ impl Mcp {
         let curl = self.curl.clone();
         let cfg = self.config(&body.to_string());
         let out = tokio::task::spawn_blocking(move || {
-            exec(&curl, &["--disable", "-K", "-"], Some(&cfg), CALL_TIMEOUT)
+            exec(
+                &curl,
+                &["--disable", "-K", "-"],
+                None,
+                Some(&cfg),
+                CALL_TIMEOUT,
+            )
         })
         .await
         .map_err(|e| CallError::Other(e.to_string()))?
@@ -577,10 +590,18 @@ struct Output {
 fn exec(
     program: &Path,
     args: &[&str],
+    home: Option<&Path>,
     input: Option<&str>,
     timeout: Duration,
 ) -> Result<Output, String> {
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    // The server found is the one every `t3` command talks to: an inherited
+    // `T3CODE_HOME` (the desktop app exports its own into the login session)
+    // would send the CLI to a data directory with no server running.
+    if let Some(home) = home {
+        command.env("T3CODE_HOME", home);
+    }
+    let mut child = command
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -634,7 +655,7 @@ fn exec(
 
 /// The read-only token kept in `<data>/t3-token`, issued when there is
 /// none or `fresh` (the last one was refused).
-async fn token(bin: &Path, data: &Path, fresh: bool) -> Result<String, String> {
+async fn token(t3: &T3Home, data: &Path, fresh: bool) -> Result<String, String> {
     let file = data.join("t3-token");
     if !fresh {
         if let Ok(token) = std::fs::read_to_string(&file) {
@@ -644,7 +665,7 @@ async fn token(bin: &Path, data: &Path, fresh: bool) -> Result<String, String> {
             }
         }
     }
-    let bin = bin.to_path_buf();
+    let (bin, home) = (t3.bin.clone(), t3.home.clone());
     let out = tokio::task::spawn_blocking(move || {
         exec(
             &bin,
@@ -662,6 +683,7 @@ async fn token(bin: &Path, data: &Path, fresh: bool) -> Result<String, String> {
                 "OpenWalkieTalkie deck",
                 "--token-only",
             ],
+            Some(&home),
             None,
             CLI_TIMEOUT,
         )
@@ -692,12 +714,14 @@ fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
 }
 
 /// `t3 thread send <thread> -`, the order on stdin.
-async fn send(bin: &Path, thread: &str, text: &str) -> Result<(), String> {
-    let (bin, thread, text) = (bin.to_path_buf(), thread.to_string(), text.to_string());
+async fn send(t3: &T3Home, thread: &str, text: &str) -> Result<(), String> {
+    let (bin, home) = (t3.bin.clone(), t3.home.clone());
+    let (thread, text) = (thread.to_string(), text.to_string());
     let out = tokio::task::spawn_blocking(move || {
         exec(
             &bin,
             &["thread", "send", "--json", &thread, "-"],
+            Some(&home),
             Some(&text),
             CLI_TIMEOUT,
         )
@@ -762,23 +786,23 @@ pub async fn run(api: Arc<Api>, mut stop: watch::Receiver<bool>) {
         if ready.is_some() {
             missing_said = false;
         }
-        let Some((bin, origin)) = ready else {
+        let Some(t3) = ready else {
             tokio::select! {
                 _ = stop.changed() => return,
                 _ = tokio::time::sleep(RETRY) => continue,
                 () = crate::dormancy::until_collect(&mut gate, false) => continue,
             }
         };
-        let end = match token(&bin, &api.paths.data, fresh_token).await {
+        let end = match token(&t3, &api.paths.data, fresh_token).await {
             Ok(token) => {
                 let mcp = Mcp {
                     curl: crate::grokbot::webhook::curl(),
-                    url: format!("{origin}/mcp"),
+                    url: format!("{}/mcp", t3.origin),
                     token,
                     session: None,
                     next: 0,
                 };
-                session(&api, mcp, &bin, &mut stop, &mut gate, &mut fresh_token).await
+                session(&api, mcp, &t3, &mut stop, &mut gate, &mut fresh_token).await
             }
             Err(why) => End::Error(why),
         };
@@ -799,7 +823,7 @@ pub async fn run(api: Arc<Api>, mut stop: watch::Receiver<bool>) {
 async fn session(
     api: &Arc<Api>,
     mut mcp: Mcp,
-    bin: &Path,
+    t3: &T3Home,
     stop: &mut watch::Receiver<bool>,
     gate: &mut watch::Receiver<crate::dormancy::Gate>,
     fresh_token: &mut bool,
@@ -830,10 +854,10 @@ async fn session(
             }
             order = order_rx.recv() => {
                 let Some(order) = order else { break End::Error("mailbox closed".into()) };
-                match send(bin, &order.thread, &order.text).await {
+                match send(t3, &order.thread, &order.text).await {
                     Ok(()) => tracing::debug!(thread = %order.thread, "t3: order sent"),
                     Err(why) => {
-                        tracing::info!(thread = %order.thread, "t3: an order did not reach its thread");
+                        tracing::info!(thread = %order.thread, why, "t3: an order did not reach its thread");
                         if let Some(id) = order.order {
                             report_undelivered(api, &principal, session_id, order.agent, id, &why).await;
                         }
