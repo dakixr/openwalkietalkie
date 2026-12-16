@@ -217,6 +217,16 @@ fi
 "${sign[@]}" "$sparkle_framework/Versions/B/Autoupdate"
 "${sign[@]}" "$sparkle_framework/Versions/B/Updater.app"
 "${sign[@]}" "$sparkle_framework"
+# An ad-hoc build has no team, and the hardened runtime's library validation
+# refuses an ad-hoc Sparkle.framework in an ad-hoc process ("different Team
+# IDs"), so the GUI would not even start. Such a build -- never a release --
+# signs with deck.entitlements plus disable-library-validation.
+if [ "$signature_kind" = ad-hoc ]; then
+    adhoc_entitlements=$(mktemp -t owt-entitlements)
+    cp "$entitlements" "$adhoc_entitlements"
+    /usr/libexec/PlistBuddy -c 'Add :com.apple.security.cs.disable-library-validation bool true' "$adhoc_entitlements"
+    entitlements=$adhoc_entitlements
+fi
 # THE deliberate change: both Mach-Os, one identifier, one entitlements file.
 # `deckd` first -- it is sealed into the app's CodeResources, so signing it
 # after the bundle would break the seal.

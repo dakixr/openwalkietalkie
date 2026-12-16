@@ -1385,6 +1385,36 @@ impl Default for Codex {
     }
 }
 
+/// `[t3]`: T3 Code on the deck (`deckd::t3`). Every open top-level thread
+/// of the T3 Code server on this machine is an agent, whichever harness
+/// (Claude, Codex, …) runs it; a spoken order is `t3 thread send`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub struct T3 {
+    /// Off takes T3 Code's threads off the deck.
+    pub enabled: bool,
+    /// T3 Code's data directory. Unset: `$T3CODE_HOME`, else `~/.t3`.
+    pub home: Option<String>,
+    /// The `t3` command. Unset: `<home>/bin/t3`.
+    pub bin: Option<String>,
+    /// How many threads the deck shows at most, newest first. 1..=32.
+    pub max_threads: u8,
+    /// How often the thread list is read, in seconds. 1..=60.
+    pub poll_s: u8,
+}
+
+impl Default for T3 {
+    fn default() -> Self {
+        T3 {
+            enabled: true,
+            home: None,
+            bin: None,
+            max_threads: 12,
+            poll_s: 2,
+        }
+    }
+}
+
 /// `[grokbot]`: Grok Bot (xAI's teammate app) on the deck, through
 /// `crate::grokbot`. Each bot set up here is a row on the deck; a press
 /// addressed to it is posted to its routine's webhook, and the bot answers
@@ -1600,6 +1630,7 @@ pub struct Config {
     pub api: Api,
     pub codex: Codex,
     pub grokbot: GrokBot,
+    pub t3: T3,
     pub trust: Trust,
     pub privacy: Privacy,
     pub agents: Agents,
